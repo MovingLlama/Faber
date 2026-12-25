@@ -112,6 +112,9 @@ class FaberFan(FanEntity):
         self._current_speed_step = 0
 
         self._run_on_cancel_fn = None
+        self._boost_cancel_fn = None
+        self._removed = False
+        self._timer_tasks = set()
         # Serialisiert Steuerbefehle: Gleichzeitige Aufrufe würden sonst mehrfach umschalten
         self._command_lock = asyncio.Lock()
 
@@ -221,17 +224,43 @@ class FaberFan(FanEntity):
 
     async def async_will_remove_from_hass(self):
         """Stoppt laufende Kalibrierung und Timer beim Entladen."""
-        if self._calibration_task and not self._calibration_task.done():
-            self._calibration_task.cancel()
+        self._removed = True
+        self._cancel_run_on_timer()
+        self._cancel_boost_timer()
         self._cancel_retry_check()
+        self._pending_command = None
         self._cancel_pending_detection()
+
+        # Ein bereits gestarteter Callback überlebt das Abbrechen des TimerHandles.
+        tasks = self._timer_tasks.copy()
+        if self._calibration_task and not self._calibration_task.done():
+            tasks.add(self._calibration_task)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _schedule_command_timer(self, delay, action):
+        """Verfolge auch Timer, die bereits auf Lock oder IR-Versand warten."""
+        async def run(now):
+            if self._removed:
+                return
+            task = asyncio.current_task()
+            self._timer_tasks.add(task)
+            try:
+                await action(now, cancel)
+            finally:
+                self._timer_tasks.discard(task)
+
+        cancel = async_call_later(self.hass, delay, run)
+        return cancel
 
     # --- POWER SENSOR LOGIK ---
 
     @callback
     def _async_power_sensor_changed(self, event):
         """Erkennt den Status anhand der gelernten Profile."""
-        if self._is_calibrating:
+        if self._removed or self._is_calibrating:
             return
 
         new_state = event.data.get("new_state")
@@ -283,7 +312,7 @@ class FaberFan(FanEntity):
     def _async_detection_settled(self, _now):
         """Übernimmt einen stabil erkannten Zustand."""
         self._detection_cancel_fn = None
-        if self._is_calibrating or self._pending_detection is None:
+        if self._removed or self._is_calibrating or self._pending_detection is None:
             self._pending_detection = None
             return
 
@@ -466,7 +495,7 @@ class FaberFan(FanEntity):
 
     async def send_command_with_retry(self, command, retry_count=0):
         """Sendet einen Befehl und prüft nach 10 Sekunden, ob sich die Leistung geändert hat."""
-        if self._is_calibrating:
+        if self._removed or self._is_calibrating:
             # Während der Kalibrierung steuert nur die Kalibrierung selbst das Gerät
             _LOGGER.debug("Kalibrierung läuft, Befehl %s wird ignoriert.", command)
             return
@@ -512,13 +541,14 @@ class FaberFan(FanEntity):
 
         # Immer nur ein Prüf-Timer, sonst folgen mehrere Wiederholungen direkt aufeinander
         self._cancel_retry_check()
-        self._retry_check_cancel_fn = async_call_later(
-            self.hass, delay, self._async_check_power_change
-        )
+        if not self._removed:
+            self._retry_check_cancel_fn = self._schedule_command_timer(
+                delay, self._async_check_power_change
+            )
 
-    async def _async_check_power_change(self, _now):
+    async def _async_check_power_change(self, _now, cancel):
         """Überprüft, ob sich die Leistung seit dem ersten Senden geändert hat. Wenn nicht, wird wiederholt."""
-        if self._is_calibrating or not self._pending_command:
+        if cancel is not self._retry_check_cancel_fn or self._is_calibrating or not self._pending_command:
             return
 
         current_power = self._read_power()
@@ -949,6 +979,8 @@ class FaberFan(FanEntity):
             _LOGGER.info("Nachlauf aktiviert. Schalte auf Stufe 1 für %s Sekunden.", self._runtime_data.run_on_seconds)
             
             await self._async_set_percentage(33)
+            if self._removed:
+                return
             
             delay = self._runtime_data.run_on_seconds 
             
@@ -960,17 +992,17 @@ class FaberFan(FanEntity):
             self._preset_mode = None
             self.async_write_ha_state()
             
-            self._run_on_cancel_fn = async_call_later(
-                self.hass, 
-                delay, 
-                self._async_execute_final_turn_off_callback
+            self._run_on_cancel_fn = self._schedule_command_timer(
+                delay, self._async_execute_final_turn_off_callback
             )
             return
 
         await self._async_execute_final_turn_off()
 
-    async def _async_execute_final_turn_off_callback(self, _now):
+    async def _async_execute_final_turn_off_callback(self, _now, cancel):
         async with self._command_lock:
+            if cancel is not self._run_on_cancel_fn or not self._run_on_active:
+                return
             await self._async_execute_final_turn_off()
 
     async def _async_execute_final_turn_off(self):
@@ -979,6 +1011,7 @@ class FaberFan(FanEntity):
 
         if self._is_on or was_in_run_on:
             await self._send_command(CMD_TURN_ON_OFF)
+            self._cancel_boost_timer()
             self._is_on = False
             self._percentage = 0
             self._current_speed_step = 0
@@ -992,9 +1025,7 @@ class FaberFan(FanEntity):
             await self._async_turn_off()
             return
             
-        if self._run_on_active and percentage != SPEED_MAPPING[1]:
-             self._cancel_run_on_timer()
-
+        # _async_turn_on übernimmt den Nachlauf ohne erneutes Umschalten.
         if not self._is_on:
             await self._async_turn_on()
 
@@ -1020,28 +1051,44 @@ class FaberFan(FanEntity):
                 await self._send_command(CMD_DECREASE)
 
         self._current_speed_step = target_step
+        self._cancel_boost_timer()
         self._percentage = SPEED_MAPPING[target_step]
         self._preset_mode = None
         self.async_write_ha_state()
 
     async def _async_set_preset_mode(self, preset_mode: str) -> None:
         if self._is_calibrating: return
-        self._cancel_run_on_timer()
         
         if preset_mode == PRESET_BOOST:
             if not self._is_on:
                 await self._async_turn_on()
             
             await self._send_command(CMD_BOOST)
+            if self._removed:
+                return
             self._preset_mode = PRESET_BOOST
-            async_call_later(self.hass, 300, self._reset_boost_status)
+            self._start_boost_timer()
         else:
             await self._async_set_percentage(self._percentage)
 
         self.async_write_ha_state()
 
-    @callback
-    def _reset_boost_status(self, _now):
-        if self._preset_mode == PRESET_BOOST:
-            self._preset_mode = None
-            self.async_write_ha_state()
+    def _cancel_boost_timer(self):
+        if self._boost_cancel_fn:
+            self._boost_cancel_fn()
+            self._boost_cancel_fn = None
+
+    def _start_boost_timer(self):
+        self._cancel_boost_timer()
+
+        @callback
+        def reset(_now):
+            if self._removed or cancel is not self._boost_cancel_fn:
+                return
+            self._boost_cancel_fn = None
+            if self._preset_mode == PRESET_BOOST:
+                self._preset_mode = None
+                self.async_write_ha_state()
+
+        cancel = async_call_later(self.hass, 300, reset)
+        self._boost_cancel_fn = cancel
